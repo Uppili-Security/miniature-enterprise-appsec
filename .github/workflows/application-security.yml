@@ -418,6 +418,7 @@ jobs:
           python security-reporting/quality_gate.py \
             --input security-reporting/parsed-findings.json
 
+ 
   notify-n8n:
     name: Notify AI PR Security Bot
     runs-on: ubuntu-latest
@@ -427,12 +428,66 @@ jobs:
     if: always() && github.event_name == 'pull_request' && needs.reporting.result == 'success'
 
     steps:
-      - name: Download consolidated findings
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Download findings from the current PR scan
+      - name: Download current consolidated findings
         uses: actions/download-artifact@v4
         with:
           name: consolidated-security-findings
           path: security-reporting
 
+      # Find the most recent main workflow run containing a valid baseline artifact
+      - name: Find latest main baseline artifact
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_IDS=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/application-security.yml/runs?branch=main&status=completed&per_page=20" \
+            --jq '.workflow_runs[].id')
+
+          for RUN_ID in $RUN_IDS; do
+            ARTIFACT_ID=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+              --jq '.artifacts[] | select(.name == "consolidated-security-findings" and .expired == false) | .id' \
+              | head -n 1)
+
+            if [ -n "$ARTIFACT_ID" ]; then
+              echo "Found baseline artifact in main run: $RUN_ID"
+              echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+          echo "::error::No valid consolidated-security-findings artifact found in recent main runs."
+          exit 1
+
+      # Download the baseline artifact from the main workflow run
+      - name: Download main baseline findings
+        uses: actions/download-artifact@v4
+        with:
+          name: consolidated-security-findings
+          path: baseline
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.baseline.outputs.run_id }}
+
+      # Compare current PR findings against main
+      - name: Compare baseline and current findings
+        run: |
+          python security-reporting/compare_findings.py \
+            --baseline baseline/parsed-findings.json \
+            --current security-reporting/parsed-findings.json \
+            --output security-reporting/new-findings.json
+
+      # Prepare payload containing only new findings
       - name: Prepare PR security payload
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -450,6 +505,12 @@ jobs:
           with open("security-reporting/parsed-findings.json", "r", encoding="utf-8") as f:
               report = json.load(f)
 
+          with open("security-reporting/new-findings.json", "r", encoding="utf-8") as f:
+              comparison = json.load(f)
+
+          comparison_summary = comparison.get("summary", {})
+          new_findings = comparison.get("findings", [])
+
           payload = {
               "repository": os.environ["REPOSITORY"],
               "pr_number": int(os.environ["PR_NUMBER"]),
@@ -458,20 +519,28 @@ jobs:
               "head_sha": os.environ["HEAD_SHA"],
               "run_url": os.environ["RUN_URL"],
               "quality_gate": os.environ["QUALITY_GATE"],
-              "summary": report.get("summary", {}),
-              "findings": report.get("findings", []),
+              "summary": {
+                  **report.get("summary", {}),
+                  "baseline_comparison": comparison_summary
+              },
+              "baseline_comparison": comparison_summary,
+              "findings": new_findings,
               "scanners": report.get("scanners", [])
           }
 
           with open("security-reporting/n8n-payload.json", "w", encoding="utf-8") as f:
               json.dump(payload, f, indent=2)
 
-          print("Payload prepared successfully.")
-          print(f"Findings: {len(payload['findings'])}")
-          print(f"Scanners: {len(payload['scanners'])}")
+          print("PR security payload prepared.")
+          print(f"Baseline findings: {comparison_summary.get('baseline_findings', 0)}")
+          print(f"Current findings: {comparison_summary.get('current_findings', 0)}")
+          print(f"New findings sent to AI: {len(new_findings)}")
+          print(f"Existing findings excluded: {comparison_summary.get('existing_findings', 0)}")
+          print(f"Resolved findings: {comparison_summary.get('resolved_findings', 0)}")
           print(f"Quality Gate: {payload['quality_gate']}")
           PY
 
+      # Send only new findings to n8n
       - name: Send findings to n8n
         env:
           N8N_WEBHOOK_URL: ${{ secrets.N8N_WEBHOOK_URL }}
@@ -493,4 +562,4 @@ jobs:
             --header "x-webhook-secret: $N8N_WEBHOOK_SECRET" \
             --data-binary @security-reporting/n8n-payload.json
 
-          echo "Successfully sent PR security findings to n8n."
+          echo "Successfully sent new PR security findings to n8n."
